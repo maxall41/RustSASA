@@ -96,7 +96,9 @@ impl<'a> pulp::WithSimd for AtomSasaKernel<'a> {
 
     #[inline(always)]
     fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
-        let atom = &self.atoms[self.atom_index];
+        let atoms = self.atoms;
+        let neighbors = self.neighbors;
+        let atom = &atoms[self.atom_index];
         let center_pos = atom.position;
         let r = atom.radius + self.probe_radius;
         let r2 = r * r;
@@ -105,27 +107,20 @@ impl<'a> pulp::WithSimd for AtomSasaKernel<'a> {
         let (sy_chunks, sy_rem) = S::as_simd_f32s(&self.sphere_points.y);
         let (sz_chunks, sz_rem) = S::as_simd_f32s(&self.sphere_points.z);
 
-        let mut accessible_points = 0.0;
-
-        // Precompute true mask for NOT operation
         let zero = simd.splat_f32s(0.0);
+        let one = simd.splat_f32s(1.0);
         let true_mask = simd.equal_f32s(zero, zero);
+        let none_blocked = simd.xor_m32s(true_mask, true_mask);
 
-        // Process chunks
-        for i in 0..sx_chunks.len() {
-            let sx = sx_chunks[i];
-            let sy = sy_chunks[i];
-            let sz = sz_chunks[i];
+        let count_accessible = |sx, sy, sz, blocked| {
+            let mut chunk_mask = blocked;
 
-            // Initialize with all false (0.0).
-            let mut chunk_mask = simd.less_than_f32s(simd.splat_f32s(1.0), simd.splat_f32s(0.0));
-
-            for neighbor in self.neighbors {
-                if self.atoms[neighbor.idx as usize].id == atom.id {
+            for neighbor in neighbors {
+                if atoms[neighbor.idx as usize].id == atom.id {
                     continue;
                 }
 
-                let neighbor_pos = self.atoms[neighbor.idx as usize].position;
+                let neighbor_pos = atoms[neighbor.idx as usize].position;
                 let vx_scalar = center_pos[0] - neighbor_pos[0];
                 let vy_scalar = center_pos[1] - neighbor_pos[1];
                 let vz_scalar = center_pos[2] - neighbor_pos[2];
@@ -154,67 +149,26 @@ impl<'a> pulp::WithSimd for AtomSasaKernel<'a> {
 
             // accessible points are !chunk_mask
             let not_occ = simd.xor_m32s(chunk_mask, true_mask);
-            let contribution =
-                simd.select_f32s(not_occ, simd.splat_f32s(1.0), simd.splat_f32s(0.0));
-            accessible_points += simd.reduce_sum_f32s(contribution);
+            simd.reduce_sum_f32s(simd.select_f32s(not_occ, one, zero))
+        };
+
+        let mut accessible_points = 0.0;
+
+        for i in 0..sx_chunks.len() {
+            accessible_points +=
+                count_accessible(sx_chunks[i], sy_chunks[i], sz_chunks[i], none_blocked);
         }
 
-        // Process remainder
-        let mut current_nb = 0;
-        for i in 0..sx_rem.len() {
-            let sx = sx_rem[i];
-            let sy = sy_rem[i];
-            let sz = sz_rem[i];
-            let mut occluded = false;
-
-            // First check the neighbor that occluded the previous point
-            if current_nb < self.neighbors.len() {
-                let neighbor = &self.neighbors[current_nb];
-                if self.atoms[neighbor.idx as usize].id != atom.id {
-                    if self.atoms[neighbor.idx as usize].id == atom.id {
-                        continue;
-                    }
-                    let n_pos = self.atoms[neighbor.idx as usize].position;
-                    let vx = center_pos[0] - n_pos[0];
-                    let vy = center_pos[1] - n_pos[1];
-                    let vz = center_pos[2] - n_pos[2];
-                    let v_mag_sq = vx * vx + vy * vy + vz * vz;
-
-                    let t = neighbor.threshold_squared;
-                    let limit = (t - v_mag_sq - r2) / (2.0 * r);
-                    let dot = sx * vx + sy * vy + sz * vz;
-                    if dot <= limit {
-                        occluded = true;
-                    }
-                }
-            }
-
-            // Only search all neighbors if the cached one didn't occlude
-            if !occluded {
-                for (idx, neighbor) in self.neighbors.iter().enumerate() {
-                    if self.atoms[neighbor.idx as usize].id == atom.id {
-                        continue;
-                    }
-                    let n_pos = self.atoms[neighbor.idx as usize].position;
-                    let vx = center_pos[0] - n_pos[0];
-                    let vy = center_pos[1] - n_pos[1];
-                    let vz = center_pos[2] - n_pos[2];
-                    let v_mag_sq = vx * vx + vy * vy + vz * vz;
-
-                    let t = neighbor.threshold_squared;
-                    let limit = (t - v_mag_sq - r2) / (2.0 * r);
-                    let dot = sx * vx + sy * vy + sz * vz;
-                    if dot <= limit {
-                        occluded = true;
-                        current_nb = idx; // Cache for next point
-                        break;
-                    }
-                }
-            }
-
-            if !occluded {
-                accessible_points += 1.0;
-            }
+        if !sx_rem.is_empty() {
+            let padding = simd
+                .mask_between_m32s(sx_rem.len() as u32, S::F32_LANES as u32)
+                .mask(); // fill padding with 1's to ignore them.
+            accessible_points += count_accessible(
+                simd.partial_load_f32s(sx_rem),
+                simd.partial_load_f32s(sy_rem),
+                simd.partial_load_f32s(sz_rem),
+                padding, // 1's are ignored, 0's are computed
+            );
         }
 
         let surface_area = 4.0 * std::f32::consts::PI * r2;
