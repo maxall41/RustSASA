@@ -38,7 +38,7 @@ path = "src/main.rs"
 required-features = ["cli"]
 
 [dev-dependencies]
-approx = "0.5.1"
+approx = "0.7.2"
 criterion = "0.7.0"
 assert_cmd = "2.2.2"
 escargot = "0.5.15"
